@@ -18,10 +18,11 @@ import time
 from pathlib import Path
 import httpx
 from btc15.domain import Market, active_market, utc
+from btc15.kalshi_health import DOCUMENTED_BASE, get_health
 from research.runner import LockBusy, WriterLock, dependency_manifest, write_heartbeat
 
 SCHEMA = 'depth-snapshot-v1'
-DEFAULT_BASE = 'https://external-api.kalshi.com/trade-api/v2'
+DEFAULT_BASE = DOCUMENTED_BASE
 
 def assert_output_safe(path):
     resolved = Path(path).expanduser().resolve()
@@ -105,6 +106,9 @@ class RestClient:
         self._last = 0.0
         self.http = httpx.Client(base_url=self.base, timeout=timeout, transport=transport, headers={'User-Agent': 'BTC15-depth-recorder/1'})
     def call(self, clock, path, params=None):
+        if get_health().admission() == 'skip':
+            return {'ok': False, 'status': None, 'body': None, 'error': 'kalshi_backoff', 'skipped': True,
+                    'request_started_at': None, 'response_received_at': None, 'latency_ms': None, 'retry_after': None}
         wait = self.min_interval - (time.monotonic() - self._last)
         if wait > 0 and self.min_interval:
             time.sleep(wait)
@@ -117,6 +121,7 @@ class RestClient:
             ended_ns = clock.mono_ns()
             body = None
             error = None
+            retry_after = response.headers.get('Retry-After')
             if response.status_code >= 400:
                 error = f'http_{response.status_code}'
             else:
@@ -126,7 +131,7 @@ class RestClient:
                     error = 'invalid_json'
             return {'ok': error is None, 'status': response.status_code, 'body': body, 'error': error,
                     'request_started_at': started_at, 'response_received_at': received_at,
-                    'latency_ms': (ended_ns - started_ns) / 1e6}
+                    'latency_ms': (ended_ns - started_ns) / 1e6, 'retry_after': retry_after}
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             ended_ns = clock.mono_ns()
             return {'ok': False, 'status': None, 'body': None, 'error': type(exc).__name__,
@@ -320,6 +325,7 @@ class Recorder:
         self.backoff = self.poll_seconds
         self.stop = False
         self._gap_for = None
+        self._kalshi_gap_open = False
     def close(self):
         self.store.close()
         if self.lock is not None:
@@ -401,19 +407,75 @@ class Recorder:
                 need_list = True
         if need_list:
             listed = self.discover(now)
+            if self._blocked(listed):
+                return self._note_kalshi_down(listed)
+            self._note_success(listed)
             if self.metadata is None:
                 self.backoff = min(30.0, max(self.poll_seconds, self.backoff * 2))
                 wrote = self._write_snapshot(None, listed, no_market=True)
                 return wrote
         elif self.metadata_at is None or (now - utc(self.metadata_at)).total_seconds() >= self.metadata_seconds:
-            self.refresh_metadata(self.metadata['ticker'])
+            refreshed = self.refresh_metadata(self.metadata['ticker'])
+            if self._blocked(refreshed):
+                return self._note_kalshi_down(refreshed)
+            self._note_success(refreshed)
         ticker = self.metadata['ticker']
         call = self.client.call(self.clock, f'/markets/{ticker}/orderbook', {'depth': 0})
-        if not call['ok']:
-            self.backoff = min(30.0, max(self.poll_seconds, self.backoff * 2))
-        else:
-            self.backoff = self.poll_seconds
+        if self._blocked(call):
+            return self._note_kalshi_down(call)
+        self._note_success(call)
+        self.backoff = self.poll_seconds
+        if self._kalshi_gap_open and call.get('ok'):
+            self.note_gap(0)
+            self._kalshi_gap_open = False
         return self._write_snapshot(ticker, call, no_market=False)
+    def _note_success(self, call):
+        if not isinstance(call, dict):
+            return
+        status = call.get('status')
+        if call.get('ok') and isinstance(status, int) and not call.get('health_observed'):
+            get_health().observe(status)
+            call['health_observed'] = True
+    def _blocked(self, call):
+        if not isinstance(call, dict):
+            return False
+        if call.get('skipped') or call.get('error') == 'kalshi_backoff':
+            return True
+        status = call.get('status')
+        if isinstance(status, int) and status >= 400:
+            if not call.get('health_observed'):
+                get_health().observe(status, call.get('retry_after'), error=call.get('error'))
+                call['health_observed'] = True
+            return True
+        if call.get('ok') is False and call.get('error') not in (None, 'invalid_json', 'no_active_market'):
+            if not call.get('health_observed'):
+                get_health().observe(None, error=call.get('error'))
+                call['health_observed'] = True
+            return True
+        return False
+    def _note_kalshi_down(self, call):
+        snap = get_health().snapshot()
+        delay = float(snap.get('backoff_seconds') or self.poll_seconds)
+        # Re-read the shared file often. HTTP stays on the probe clock, not this sleep.
+        self.backoff = min(30.0, max(self.poll_seconds, delay))
+        if self._kalshi_gap_open:
+            return None
+        self._kalshi_gap_open = True
+        record = {
+            'schema': SCHEMA,
+            'event': 'gap',
+            'fail_closed': True,
+            'open': True,
+            'previous_received_at': self.store.state.get('last_received_at'),
+            'first_failure_at': snap.get('first_failure_at'),
+            'last_status_code': snap.get('last_status_code'),
+            'consecutive_failures': snap.get('consecutive_failures'),
+            'resumed_at': None,
+            'note': 'Kalshi returned non-2xx or the shared probe is waiting. No book snapshot was written.',
+            'http_status': call.get('status') if isinstance(call, dict) else None,
+        }
+        self.store.append(record)
+        return record
     def _write_snapshot(self, ticker, call, no_market):
         ladders, flags = (None, {'empty': False, 'one_sided': False, 'malformed': False, 'missing': True})
         if call.get('ok') and not no_market:
@@ -506,7 +568,7 @@ def main(argv=None):
     parser.add_argument('--segment-bytes', type=int, default=8 * 1024 * 1024)
     parser.add_argument('--max-total-bytes', type=int, default=512 * 1024 * 1024)
     parser.add_argument('--slow-response-ms', type=float, default=5000.0)
-    parser.add_argument('--base-url', default=DEFAULT_BASE)
+    parser.add_argument('--base-url', default=os.environ.get('KALSHI_BASE', DEFAULT_BASE))
     args = parser.parse_args(argv)
     if args.poll_seconds < 1:
         raise SystemExit('--poll-seconds must be at least 1')

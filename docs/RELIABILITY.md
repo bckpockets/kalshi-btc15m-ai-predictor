@@ -67,3 +67,31 @@ python -m research.resume --sqlite /workspace/kalshi-paper-taker/runtime.sqlite 
 The first command only prints the preflight. The second is the paper process. This script's wake entry does not pass `--attach`. Confirm the printed manifest still shows baseline cash **100**, `taker-confirm-v1`, `statistical-proxy-v1`, and the original `armed_at` before attaching. Current cash is expected to stay **81.42** with the open position still open. Do not point `DATABASE_PATH` at a new file.
 
 The depth directory from the archive may be resumed. The new process appends a gap after `2026-11-06T21:06:50Z` and then records only new polls. It must not be described as continuous with the pre-boot file. The previous `--until` was `2026-11-06T23:20:00Z` and was not reached.
+
+## Kalshi 403 backoff
+
+The host stays `https://external-api.kalshi.com/trade-api/v2`. A 403 does not switch the client to `api.elections.kalshi.com`.
+
+`KALSHI_HEALTH_PATH` is one file read by both processes. The first 403 marks the run unhealthy, writes `first_failure_at`, `last_status_code`, `consecutive_failures`, and `last_success_at` into that file and into `status.json` beside the sqlite, and logs those fields. New intents stay closed (`kalshi_unhealthy`) until a later response is 2xx. The depth recorder appends one open `gap` and does not store the error body as a book snapshot or advance the book heartbeat. The next 2xx clears the pause, and the depth file then records `resumed_at` from the last real receive time. The existing coverage gate still refuses the first intent after a long hole. Settlement still requires Kalshi `status` of `settled` or `finalized` and `result` of `yes` or `no`. An open YES is not paid just because the contract's close time has passed.
+
+403 waits start at 60 seconds and double, with 0.8–1.2 jitter, until **900 seconds (15 minutes)**. That cap is inside the 10–30 minute range: two processes together then send about one probe every 15 minutes instead of a request every few seconds. 429 and 5xx cap at **600 seconds**. A numeric `Retry-After` is used as given, but not above **1800 seconds**. There is no tight retry loop.
+
+On the box, after stopping the old processes there (not from this workspace), attach the same ledger with the outage start recorded:
+
+```bash
+export KALSHI_BASE=https://external-api.kalshi.com/trade-api/v2
+export KALSHI_HEALTH_PATH=/workspace/kalshi-public-health.json
+export KALSHI_OUTAGE_STARTED_AT=2026-11-07T21:49:37Z
+unset MODEL_PATH
+python -m research.resume \
+  --sqlite /workspace/kalshi-paper-taker/runtime.sqlite \
+  --expect-baseline-cash 100 \
+  --status /workspace/kalshi-paper-taker/status.json \
+  --attach
+python -m research.depth_recorder \
+  --output /workspace/kalshi-depth-prospective \
+  --until 2026-11-14T00:40:00Z \
+  --poll-seconds 3
+```
+
+Do not delete the sqlite, do not arm again, and do not change the baseline. `KALSHI_OUTAGE_STARTED_AT` is copied into `first_failure_at` only when a 403 is observed and that field is still empty.

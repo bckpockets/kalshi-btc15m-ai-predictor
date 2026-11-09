@@ -34,6 +34,13 @@ def armed(tmp_path, name='taker.sqlite'):
 def cash(store):
     return store.frame('select cash from account').cash[0]
 
+def test_unhealthy_kalshi_opens_no_intent(tmp_path):
+    store = armed(tmp_path, 'unhealthy.sqlite')
+    blocked = propose(store, mkt(), .8, touch(), AT, AT, 600, Risk(), 1, True, True, 10, feeds_ok=False)
+    assert blocked['reason'] == 'kalshi_unhealthy'
+    assert store.open_intents() == []
+    assert cash(store) == 1000
+
 def test_coverage_gap_blocks_a_new_intent_and_does_not_touch_cash(tmp_path):
     from btc15.execution import coverage_allows_entry
     store = armed(tmp_path, 'gap.sqlite')

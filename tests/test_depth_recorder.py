@@ -81,10 +81,16 @@ def test_empty_one_sided_malformed_and_error(tmp_path):
         {'body': {'markets': [market]}},
         {'status': 500, 'error': 'http_500', 'body': None},
     ])
+    from btc15.kalshi_health import reset_health
+    reset_health(rng=lambda: 0.5)
     recorder = Recorder(tmp_path, script, clock, poll_seconds=3)
     failed = recorder.step()
-    assert failed['error'] == 'http_500' and failed['orderbook_fp'] is None and failed['flags']['error'] is True
-    assert recorder.backoff == 6
+    assert failed['event'] == 'gap' and failed['open'] is True and failed['resumed_at'] is None
+    assert failed['http_status'] == 500
+    loaded, _skipped = read_records(tmp_path)
+    assert not any(row.get('event') == 'snapshot' for row in loaded)
+    assert recorder.backoff == 15
+    reset_health()
     recorder.client = Script([{'body': {'orderbook_fp': {'yes_dollars': {'nope': 1}, 'no_dollars': []}}}])
     bad = recorder.step()
     assert bad['flags']['malformed'] is True and bad['raw_orderbook_fp']['yes_dollars'] == {'nope': 1}

@@ -3,6 +3,7 @@ import atexit
 import copy
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from collections import deque
@@ -15,6 +16,7 @@ from btc15.model import statistical, Predictor, BASIS_SIGMA_USD
 from btc15.store import Store
 from btc15.paper import Risk
 from btc15.execution import coverage_allows_entry, step_execution, TAKER_FEE_TYPES, EXECUTION_MODEL, FEE_SCHEDULE
+from btc15.kalshi_health import DOCUMENTED_BASE, KalshiUnavailable, get_health, write_status
 
 def fee_multiplier(series):
     """Quadratic multiplier, or None if series metadata is missing or unsupported.
@@ -52,7 +54,7 @@ class Engine:
         self.discovery=max(5., float(os.getenv('MARKET_DISCOVERY_SECONDS','60')))
         self.candles_every=max(1., float(os.getenv('CANDLE_SECONDS','60')))
         self.trade_every=max(1, int(os.getenv('TRADES_EVERY_CYCLES','5')))
-        self.k=Kalshi(os.getenv('KALSHI_BASE','https://external-api.kalshi.com/trade-api/v2'), list_ttl=self.discovery)
+        self.k=Kalshi(os.getenv('KALSHI_BASE', DOCUMENTED_BASE), list_ttl=self.discovery)
         self.c=Coinbase();self.model=Predictor(os.getenv('MODEL_PATH','artifacts/model.joblib'))
         self.state={'error':'Connecting to public feeds…','market':None,'prediction':None,'tick':None,'candles':pd.DataFrame(),'book':{},'trades':[]}
         self.ticks=deque(maxlen=5000);self.ids=set();self.enabled=False;self.allow_proxy=False;self.risk=Risk()
@@ -143,6 +145,9 @@ class Engine:
                         gap=self.discovery
                         if active_now is None or active_now.remaining(now())<30:gap=min(15., self.discovery)
                         next_discovery=time.monotonic()+gap
+                    except KalshiUnavailable as exc:
+                        book_error=str(exc)
+                        next_discovery=time.monotonic()+15
                     except Exception:
                         logging.warning('Kalshi market discovery failed', exc_info=True)
                         next_discovery=time.monotonic()+15
@@ -172,9 +177,13 @@ class Engine:
                     if market_received is not None and book_needed(market, market_received):
                         try:
                             book=self.k.book(market.ticker);book_received=now();fetched_book=True
+                        except KalshiUnavailable as exc:
+                            book_error=str(exc)
                         except Exception as e:book_error=str(e)
                     if ticker_changed or cycle%self.trade_every==0:
                         try:trades=self.k.trades(market.ticker)
+                        except KalshiUnavailable as exc:
+                            book_error=book_error or str(exc)
                         except Exception as e:book_error=book_error or str(e)
                 with self.lock:tick=copy.deepcopy(self.state['tick']);recent=list(self.ticks);enabled=self.enabled;allow_proxy=self.allow_proxy;risk=copy.copy(self.risk)
                 at=now()
@@ -210,16 +219,33 @@ class Engine:
                 coverage_ok=coverage_allows_entry(self._last_forecast_at, at, self.poll)
                 if prediction is not None:
                     self._last_forecast_at=at
+                feeds_ok=get_health().allows_intents()
+                if not feeds_ok:
+                    snap=get_health().snapshot()
+                    error=error or (
+                        f"Kalshi unhealthy status={snap.get('last_status_code')} "
+                        f"consecutive={snap.get('consecutive_failures')} "
+                        f"first_failure_at={snap.get('first_failure_at')} "
+                        f"last_success_at={snap.get('last_success_at')}"
+                    )
                 if not self.store.legacy_readonly:
                     try:
-                        step_execution(self.store,market,prediction['probability'] if prediction else None,book,book_received,at,risk,fee_multiplier(series),enabled,allow_proxy,self.age,self.min_latency,self.max_intent_age,bool(fetched_book and book_received is not None),coverage_ok)
+                        step_execution(self.store,market,prediction['probability'] if prediction else None,book,book_received,at,risk,fee_multiplier(series),enabled,allow_proxy,self.age,self.min_latency,self.max_intent_age,bool(fetched_book and book_received is not None),coverage_ok,feeds_ok)
                     except Exception:
                         logging.exception('Paper execution step failed')
+                try:
+                    write_status(Path(self.store.path).with_name('status.json'), get_health().snapshot(), error if not feeds_ok else None)
+                except Exception:
+                    logging.warning('Kalshi status.json write failed', exc_info=True)
                 with self.lock:self.state.update(market=market,tick=tick,candles=candles,book=book,trades=trades,prediction=prediction,error=error,book_error=book_error,series=series,updated=at,market_received=market_received,book_received=book_received,latency_ms=(time.monotonic()-started)*1000)
-                if time.monotonic()>=next_settle:
+                if time.monotonic()>=next_settle and get_health().allows_intents():
                     for ticker in self.store.pending():
                         if self.stop.is_set():break
-                        m=self.k.market(ticker);self.store.market(m);label=official_label(m)
+                        try:
+                            m=self.k.market(ticker)
+                        except KalshiUnavailable:
+                            break
+                        self.store.market(m);label=official_label(m)
                         if label is not None:self.store.settle(ticker,label,now().isoformat())
                     next_settle=time.monotonic()+60
             except Exception as e:
